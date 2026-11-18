@@ -8,6 +8,12 @@ type ListLatestRequest struct {
 	LatestID   uint  `json:"latest_id"`
 }
 
+// SearchRequest 按视频标题或作者用户名搜索，分页游标与最新流一致。
+type SearchRequest struct {
+	Query string `json:"query"`
+	ListLatestRequest
+}
+
 // FeedAuthor 只包含作者的公开信息，不包含密码和登录凭证。
 type FeedAuthor struct {
 	ID       uint   `json:"id"`

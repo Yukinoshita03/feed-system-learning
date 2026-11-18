@@ -37,6 +37,23 @@ func (h *FeedHandler) ListLatest(c *gin.Context) {
 	c.JSON(http.StatusOK, result)
 }
 
+// POST /feed/search：按视频标题或作者用户名搜索，允许游客访问。
+func (h *FeedHandler) Search(c *gin.Context) {
+	var req SearchRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "请求格式不正确"})
+		return
+	}
+	viewerID, _ := c.Get(middleware.AccountIDKey)
+	accountID, _ := viewerID.(uint)
+	result, err := h.service.Search(c.Request.Context(), req, accountID)
+	if err != nil {
+		writeFeedError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, result)
+}
+
 // POST /feed/listFollowing：读取当前登录用户的关注流。
 // 第一页游标为 0；下一页传上一页返回的 next_time、next_id。
 func (h *FeedHandler) ListFollowing(c *gin.Context) {

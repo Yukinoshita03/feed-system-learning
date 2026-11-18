@@ -6,6 +6,7 @@ import (
 	"feed-system-learning/internal/account"
 	"feed-system-learning/internal/cache"
 	"feed-system-learning/internal/video"
+	"strings"
 	"time"
 
 	"gorm.io/gorm"
@@ -16,6 +17,32 @@ type FeedRepository struct {
 	db     *gorm.DB
 	videos *video.VideoRepository
 	cache  *cache.Client
+}
+
+// Search 返回标题或作者用户名包含关键词的视频。
+func (r *FeedRepository) Search(ctx context.Context, term string, limit int, latestBefore time.Time, idBefore uint) ([]video.Video, error) {
+	if limit <= 0 {
+		return nil, errors.New("查询数量必须大于 0")
+	}
+	if latestBefore.IsZero() != (idBefore == 0) {
+		return nil, errors.New("查询游标必须同时提供时间和 ID")
+	}
+	// ! 是 LIKE 转义符，确保用户输入的 %、_ 和 ! 按普通字符匹配。
+	pattern := "%" + strings.NewReplacer("!", "!!", "%", "!%", "_", "!_").Replace(term) + "%"
+	items := make([]video.Video, 0)
+	query := r.db.WithContext(ctx).Model(&video.Video{}).
+		Select("videos.*").
+		Joins("LEFT JOIN accounts ON accounts.id = videos.author_id").
+		Where("(videos.title LIKE ? ESCAPE '!' OR accounts.username LIKE ? ESCAPE '!')", pattern, pattern).
+		Where("videos.create_time > ?", time.UnixMilli(0)).
+		Order("videos.create_time DESC, videos.id DESC")
+	if !latestBefore.IsZero() {
+		query = query.Where("(videos.create_time < ? OR (videos.create_time = ? AND videos.id < ?))", latestBefore, latestBefore, idBefore)
+	}
+	if err := query.Limit(limit).Find(&items).Error; err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 // NewFeedRepository 注入数据库连接，供后面的查询方法使用。

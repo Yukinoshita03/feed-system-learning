@@ -111,6 +111,7 @@ func SetRouter(db *gorm.DB, tokens *auth.TokenManager, redisClient *redis.Client
 	feedhandler := feed.NewFeedHandler(feedservice)
 	feedRoutes := r.Group("/feed", middleware.OptionalJWT(tokens, accountrepo))
 	feedRoutes.POST("/listLatest", feedhandler.ListLatest)
+	feedRoutes.POST("/search", feedhandler.Search)
 	// 榜单公开可读；带上登录态时会返回当前用户对每条视频的点赞状态。
 	feedRoutes.POST("/listByLikes", feedhandler.ListByLikes)
 	feedRoutes.POST("/listByHot", feedhandler.ListByHot)

@@ -7,7 +7,9 @@ import (
 	"fmt"
 	"sort"
 	"strconv"
+	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // ErrInvalidFeed 供后续 Handler 识别参数错误，返回 HTTP 400。
@@ -34,6 +36,23 @@ func (s *FeedService) ListLatest(ctx context.Context, req ListLatestRequest, vie
 	videos, err := s.repo.ListLatest(ctx, limit+1, latestBefore, req.LatestID)
 	if err != nil {
 		return ListLatestResponse{}, fmt.Errorf("查询最新视频失败：%w", err)
+	}
+	return s.buildFeedPage(ctx, videos, limit, viewerID)
+}
+
+// Search 以标题或作者用户名查询视频，使用与最新流相同的分页和响应。
+func (s *FeedService) Search(ctx context.Context, req SearchRequest, viewerID uint) (ListLatestResponse, error) {
+	query := strings.TrimSpace(req.Query)
+	if query == "" || utf8.RuneCountInString(query) > 100 {
+		return ListLatestResponse{}, fmt.Errorf("%w：搜索词必须为 1 到 100 个字符", ErrInvalidFeed)
+	}
+	limit, latestBefore, err := s.parseListCursor(req.ListLatestRequest)
+	if err != nil {
+		return ListLatestResponse{}, err
+	}
+	videos, err := s.repo.Search(ctx, query, limit+1, latestBefore, req.LatestID)
+	if err != nil {
+		return ListLatestResponse{}, fmt.Errorf("搜索视频失败：%w", err)
 	}
 	return s.buildFeedPage(ctx, videos, limit, viewerID)
 }
