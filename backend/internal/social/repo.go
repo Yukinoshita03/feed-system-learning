@@ -2,11 +2,9 @@ package social
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"feed-system-learning/internal/account"
 	"feed-system-learning/internal/notification"
-	"fmt"
 	"math/rand/v2"
 	"sort"
 	"time"
@@ -51,20 +49,11 @@ func (r *Repository) SetFollowing(ctx context.Context, actorID, targetID uint, a
 					// 联合唯一索引保证重复关注不会创建重复关系。
 				} else {
 					if targetID != actorID {
-						payload, err := json.Marshal(notification.FollowCreatedEvent{
+						if err := notification.NewRepository(tx).CreateFollowNotification(ctx, notification.FollowCreatedEvent{
 							FollowID:   relationship.ID,
 							ActorID:    actorID,
 							ReceiverID: targetID,
-						})
-						if err != nil {
-							return err
-						}
-						outbox := notification.OutboxMessage{
-							EventKey:  fmt.Sprintf("follow:%d", relationship.ID),
-							EventType: "follow.created",
-							Payload:   payload,
-						}
-						if err := tx.Create(&outbox).Error; err != nil {
+						}); err != nil {
 							return err
 						}
 					}

@@ -3,19 +3,21 @@ package notification
 import (
 	"context"
 	"errors"
-	"feed-system-learning/internal/mq"
 	"feed-system-learning/internal/pagination"
 )
 
 var ErrInvalidNotification = errors.New("请提供 1 到 100 个有效消息 ID，或使用 all=true 标记全部已读")
 
+// ErrPermanent 保留事件字段校验使用的永久错误分类。
+// 计划 B 不再通过消息队列重试，但生产端仍需区分无效事件和数据库错误。
+var ErrPermanent = errors.New("消息无法处理")
+
 type Service struct {
-	repo     *Repository
-	mqClient *mq.Client
+	repo *Repository
 }
 
-func NewService(repo *Repository, mqClient *mq.Client) *Service {
-	return &Service{repo: repo, mqClient: mqClient}
+func NewService(repo *Repository) *Service {
+	return &Service{repo: repo}
 }
 
 func (s *Service) List(ctx context.Context, receiverID uint, req pagination.Request, unreadOnly bool) (Page, error) {

@@ -27,7 +27,7 @@ func newNotificationFixture(t *testing.T) (*gorm.DB, *Repository) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = sqlDB.Close() })
-	dbtest.Migrate(t, database, &Notification{}, &OutboxMessage{})
+	dbtest.Migrate(t, database, &Notification{})
 	return database, NewRepository(database)
 }
 
@@ -40,7 +40,7 @@ func countReceiver(t *testing.T, db *gorm.DB, receiverID uint) int64 {
 	return count
 }
 
-// 同一条消息可能被重复投递（未 ACK 后连接重建），落库必须靠 event_key 保持幂等。
+// 同一业务事件可能被重复处理，落库必须靠 event_key 保持幂等。
 func TestCreateNotificationIsIdempotent(t *testing.T) {
 	db, repo := newNotificationFixture(t)
 	ctx := context.Background()

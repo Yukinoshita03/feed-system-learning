@@ -2,8 +2,6 @@ package video
 
 import (
 	"context"
-	"encoding/json"
-	"fmt"
 
 	"feed-system-learning/internal/notification"
 
@@ -19,8 +17,15 @@ func NewLikeRepository(db *gorm.DB, videos *VideoRepository) *LikeRepository {
 	return &LikeRepository{db: db, videos: videos}
 }
 
-// SetLiked 同步提交点赞事实和 Outbox；计数消费者异步更新独立的计数表。
+// SetLiked 在同一事务中提交点赞、计数和通知。
+// MySQL 死锁会回滚整个事务，因此只对明确的 1213 错误做有限次完整重试。
 func (r *LikeRepository) SetLiked(ctx context.Context, videoID, accountID uint, liked bool) (LikeResult, error) {
+	return retryLikeDeadlock(ctx, func() (LikeResult, error) {
+		return r.setLikedOnce(ctx, videoID, accountID, liked)
+	})
+}
+
+func (r *LikeRepository) setLikedOnce(ctx context.Context, videoID, accountID uint, liked bool) (LikeResult, error) {
 	result := LikeResult{}
 	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var current Video
@@ -40,21 +45,12 @@ func (r *LikeRepository) SetLiked(ctx context.Context, videoID, accountID uint, 
 				return err
 			}
 			if current.AuthorID != accountID {
-				payload, err := json.Marshal(notification.LikeCreatedEvent{
+				if err := notification.NewRepository(tx).CreateLikeNotification(ctx, notification.LikeCreatedEvent{
 					LikeID:     existing.ID,
 					VideoID:    videoID,
 					ActorID:    accountID,
 					ReceiverID: current.AuthorID,
-				})
-				if err != nil {
-					return err
-				}
-				outbox := notification.OutboxMessage{
-					EventKey:  fmt.Sprintf("like:%d", existing.ID),
-					EventType: "like.created",
-					Payload:   payload,
-				}
-				if err := tx.Create(&outbox).Error; err != nil {
+				}); err != nil {
 					return err
 				}
 			}

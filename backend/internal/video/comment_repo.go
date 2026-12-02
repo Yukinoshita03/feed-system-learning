@@ -2,12 +2,11 @@ package video
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"feed-system-learning/internal/notification"
-	"fmt"
 
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 type CommentRepository struct {
@@ -19,12 +18,30 @@ func NewCommentRepository(db *gorm.DB, videos *VideoRepository) *CommentReposito
 	return &CommentRepository{db: db, videos: videos}
 }
 
-// Create 同步保存正文和 Outbox，计数在后台更新。
+// Create 在同一事务中提交正文、计数和通知。
 func (r *CommentRepository) Create(ctx context.Context, item *Comment) error {
 	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var current Video
 		if err := tx.Select("id", "author_id").First(&current, item.VideoID).Error; err != nil {
 			return err
+		}
+		receiverID := current.AuthorID
+		var replyToID uint
+		if item.ReplyToID != nil {
+			var target Comment
+			// 锁住被回复评论，避免它在校验后、提交前被删除。
+			if err := tx.Clauses(clause.Locking{Strength: "SHARE"}).
+				Where("id = ? AND video_id = ? AND is_deleted = ?", *item.ReplyToID, item.VideoID, false).
+				First(&target).Error; err != nil {
+				return err
+			}
+			rootID := target.ID
+			if target.RootID != nil {
+				rootID = *target.RootID
+			}
+			item.RootID = &rootID
+			receiverID = target.AuthorID
+			replyToID = target.ID
 		}
 		if err := tx.Create(item).Error; err != nil {
 			return interactionError(err)
@@ -32,22 +49,14 @@ func (r *CommentRepository) Create(ctx context.Context, item *Comment) error {
 		if err := recordCounterDelta(tx, item.VideoID, KindComment, 1); err != nil {
 			return err
 		}
-		if current.AuthorID != item.AuthorID {
-			payload, err := json.Marshal(notification.CommentCreatedEvent{
+		if receiverID != item.AuthorID {
+			if err := notification.NewRepository(tx).CreateCommentNotification(ctx, notification.CommentCreatedEvent{
 				CommentID:  item.ID,
 				VideoID:    item.VideoID,
 				ActorID:    item.AuthorID,
-				ReceiverID: current.AuthorID,
-			})
-			if err != nil {
-				return err
-			}
-			outbox := notification.OutboxMessage{
-				EventKey:  fmt.Sprintf("comment:%d", item.ID),
-				EventType: "comment.created",
-				Payload:   payload,
-			}
-			if err := tx.Create(&outbox).Error; err != nil {
+				ReceiverID: receiverID,
+				ReplyToID:  replyToID,
+			}); err != nil {
 				return err
 			}
 		}
@@ -62,9 +71,8 @@ func (r *CommentRepository) List(ctx context.Context, videoID, beforeID uint, li
 		return nil, err
 	}
 	items := make([]CommentView, 0)
-	query := r.db.WithContext(ctx).Model(&Comment{}).
-		Select("comments.*, accounts.username").
-		Joins("JOIN accounts ON accounts.id = comments.author_id").Where("comments.video_id = ?", videoID)
+	query := r.commentViews(ctx).
+		Where("comments.video_id = ? AND comments.is_deleted = ?", videoID, false)
 	if beforeID > 0 {
 		query = query.Where("comments.id < ?", beforeID)
 	}
@@ -72,7 +80,45 @@ func (r *CommentRepository) List(ctx context.Context, videoID, beforeID uint, li
 	return items, err
 }
 
-// Delete 只允许作者删除；正文删除和扣减事件在同一事务提交。
+// ListThreads 返回视频的一级评论，包括已删除但保留楼层的占位。
+func (r *CommentRepository) ListThreads(ctx context.Context, videoID, beforeID uint, limit int) ([]CommentView, error) {
+	var current Video
+	if err := r.db.WithContext(ctx).Select("id").First(&current, videoID).Error; err != nil {
+		return nil, err
+	}
+	items := make([]CommentView, 0)
+	query := r.commentViews(ctx).Where("comments.video_id = ? AND comments.root_id IS NULL", videoID)
+	if beforeID > 0 {
+		query = query.Where("comments.id < ?", beforeID)
+	}
+	err := query.Order("comments.id DESC").Limit(limit).Scan(&items).Error
+	return items, err
+}
+
+// ListReplies 以一级评论 ID 查询回复；保留已删除回复以维持回复关系。
+func (r *CommentRepository) ListReplies(ctx context.Context, rootID, beforeID uint, limit int) ([]CommentView, error) {
+	var root Comment
+	if err := r.db.WithContext(ctx).Select("id").Where("id = ? AND root_id IS NULL", rootID).First(&root).Error; err != nil {
+		return nil, err
+	}
+	items := make([]CommentView, 0)
+	query := r.commentViews(ctx).Where("comments.root_id = ?", rootID)
+	if beforeID > 0 {
+		query = query.Where("comments.id < ?", beforeID)
+	}
+	err := query.Order("comments.id DESC").Limit(limit).Scan(&items).Error
+	return items, err
+}
+
+func (r *CommentRepository) commentViews(ctx context.Context) *gorm.DB {
+	return r.db.WithContext(ctx).Model(&Comment{}).
+		Select("comments.*, accounts.username, COALESCE(reply_accounts.username, '') AS reply_to_username").
+		Joins("JOIN accounts ON accounts.id = comments.author_id").
+		Joins("LEFT JOIN comments AS reply_targets ON reply_targets.id = comments.reply_to_id").
+		Joins("LEFT JOIN accounts AS reply_accounts ON reply_accounts.id = reply_targets.author_id")
+}
+
+// Delete 只允许作者删除；正文删除和计数扣减在同一事务提交。
 func (r *CommentRepository) Delete(ctx context.Context, commentID, authorID uint) (bool, error) {
 	var changed bool
 	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
@@ -83,7 +129,9 @@ func (r *CommentRepository) Delete(ctx context.Context, commentID, authorID uint
 		if item.AuthorID != authorID {
 			return ErrCommentForbidden
 		}
-		result := tx.Where("id = ? AND author_id = ?", commentID, authorID).Delete(&Comment{})
+		result := tx.Model(&Comment{}).
+			Where("id = ? AND author_id = ? AND is_deleted = ?", commentID, authorID, false).
+			Updates(map[string]any{"is_deleted": true, "content": ""})
 		if result.Error != nil {
 			return result.Error
 		}

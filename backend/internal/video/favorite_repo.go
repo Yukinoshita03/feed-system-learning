@@ -2,8 +2,6 @@ package video
 
 import (
 	"context"
-	"encoding/json"
-	"fmt"
 
 	"feed-system-learning/internal/notification"
 
@@ -19,7 +17,7 @@ func NewFavoriteRepository(db *gorm.DB, videos *VideoRepository) *FavoriteReposi
 	return &FavoriteRepository{db: db, videos: videos}
 }
 
-// SetFavorited 只同步写收藏事实和 Outbox，不锁视频行或更新展示计数。
+// SetFavorited 在同一事务中提交收藏、计数和通知。
 func (r *FavoriteRepository) SetFavorited(ctx context.Context, videoID, accountID uint, active bool) (FavoriteResult, error) {
 	var result FavoriteResult
 	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
@@ -39,23 +37,14 @@ func (r *FavoriteRepository) SetFavorited(ctx context.Context, videoID, accountI
 			if err := recordCounterDelta(tx, videoID, KindFavorite, 1); err != nil {
 				return err
 			}
-			// 只写 outbox，通知由 Consumer 异步落库；自己收藏自己的视频不通知。
+			// 自己收藏自己的视频不通知。
 			if current.AuthorID != accountID {
-				payload, err := json.Marshal(notification.FavoriteCreatedEvent{
+				if err := notification.NewRepository(tx).CreateFavoriteNotification(ctx, notification.FavoriteCreatedEvent{
 					FavoriteID: existing.ID,
 					VideoID:    videoID,
 					ActorID:    accountID,
 					ReceiverID: current.AuthorID,
-				})
-				if err != nil {
-					return err
-				}
-				outbox := notification.OutboxMessage{
-					EventKey:  fmt.Sprintf("favorite:%d", existing.ID),
-					EventType: "favorite.created",
-					Payload:   payload,
-				}
-				if err := tx.Create(&outbox).Error; err != nil {
+				}); err != nil {
 					return err
 				}
 			}

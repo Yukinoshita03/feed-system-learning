@@ -199,6 +199,11 @@ func (f *BucketFiller) Fill(ctx context.Context) error {
 	var errs []error
 	for _, source := range bucketSources {
 		start := end.Add(-source.lookback)
+		countExpr := "COUNT(*)"
+		if source.kind == video.KindComment {
+			// 删除评论保留占位行；仍生成零值桶，以覆盖本窗口之前的统计。
+			countExpr = "SUM(CASE WHEN is_deleted = false THEN 1 ELSE 0 END)"
+		}
 		// table 和 kind 都来自本文件内的常量表，不是外部输入，可以安全拼接；
 		// 表名无法用占位符参数化。
 		stmt := fmt.Sprintf(`
@@ -206,12 +211,12 @@ func (f *BucketFiller) Fill(ctx context.Context) error {
 			SELECT video_id,
 			       DATE_FORMAT(created_at, '%%Y-%%m-%%d %%H:00:00'),
 			       ?,
-			       COUNT(*)
+			       %s
 			FROM %s
 			WHERE created_at >= ? AND created_at < ?
 			GROUP BY video_id, DATE_FORMAT(created_at, '%%Y-%%m-%%d %%H:00:00')
 			ON DUPLICATE KEY UPDATE count = VALUES(count)
-		`, source.table)
+		`, countExpr, source.table)
 
 		if err := f.db.WithContext(ctx).Exec(stmt, source.kind, start, end).Error; err != nil {
 			errs = append(errs, fmt.Errorf("填充 %s 桶失败：%w", source.kind, err))

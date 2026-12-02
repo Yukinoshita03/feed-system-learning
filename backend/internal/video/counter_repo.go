@@ -4,13 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"sort"
 	"strings"
 	"time"
 
+	"gorm.io/gorm/clause"
+
 	driver "github.com/go-sql-driver/mysql"
 	"gorm.io/gorm"
-	"gorm.io/gorm/clause"
 )
 
 type CounterRepository struct{ db *gorm.DB }
@@ -29,78 +29,6 @@ func interactionError(err error) error {
 		return gorm.ErrRecordNotFound
 	}
 	return err
-}
-
-// ApplyBatch 先在数据库去重，再合并增量；与消费记录在同一事务提交。
-func (r *CounterRepository) ApplyBatch(ctx context.Context, events []CounterEvent) error {
-	for _, event := range events {
-		if err := event.Validate(); err != nil {
-			return err
-		}
-	}
-	if len(events) == 0 {
-		return nil
-	}
-	events = append([]CounterEvent(nil), events...)
-	sort.Slice(events, func(i, j int) bool { return events[i].EventID < events[j].EventID })
-	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		deltas := make(map[uint]*VideoCounter)
-		for _, event := range events {
-			receipt := VideoCounterConsumption{EventID: event.EventID, ProcessedAt: time.Now().UTC()}
-			if err := tx.Create(&receipt).Error; err != nil {
-				if duplicateKey(err, "PRIMARY") {
-					continue
-				}
-				return err
-			}
-			if deltas[event.VideoID] == nil {
-				deltas[event.VideoID] = &VideoCounter{VideoID: event.VideoID}
-			}
-			delta := deltas[event.VideoID]
-			switch event.Kind {
-			case KindLike:
-				delta.LikesCount += event.Delta
-			case KindFavorite:
-				delta.FavoritesCount += event.Delta
-			case KindComment:
-				delta.CommentsCount += event.Delta
-			}
-		}
-		ids := make([]uint, 0, len(deltas))
-		for id := range deltas {
-			ids = append(ids, id)
-		}
-		sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
-		for _, id := range ids {
-			delta := deltas[id]
-			// 相抵为零的事件仍已去重；跳过无必要的行更新。
-			if delta.LikesCount == 0 && delta.FavoritesCount == 0 && delta.CommentsCount == 0 {
-				continue
-			}
-			result := tx.Model(&VideoCounter{}).Where("video_id = ?", id).Updates(map[string]any{
-				"likes_count":     gorm.Expr("likes_count + ?", delta.LikesCount),
-				"favorites_count": gorm.Expr("favorites_count + ?", delta.FavoritesCount),
-				"comments_count":  gorm.Expr("comments_count + ?", delta.CommentsCount),
-				"updated_at":      time.Now().UTC(),
-			})
-			if result.Error != nil {
-				return result.Error
-			}
-			if result.RowsAffected == 0 {
-				// 当前读判断视频是否已删除，避免 RR 快照误判；迟到事件不重建计数行。
-				var current Video
-				err := tx.Select("id").Clauses(clause.Locking{Strength: "SHARE"}).First(&current, id).Error
-				if errors.Is(err, gorm.ErrRecordNotFound) {
-					continue
-				}
-				if err != nil {
-					return err
-				}
-				return fmt.Errorf("视频 %d 的计数投影缺失，请停写修复后重试", id)
-			}
-		}
-		return nil
-	})
 }
 
 // Fill 一次补齐整页展示计数；元数据缓存里的旧计数始终被覆盖。
@@ -146,8 +74,30 @@ func (r *CounterRepository) Fill(ctx context.Context, videos []Video) error {
 	return nil
 }
 
+// counterMigrationState records an explicit offline cutover from the old async counters.
+type counterMigrationState struct {
+	Name        string    `gorm:"primaryKey;size:64"`
+	CompletedAt time.Time `gorm:"not null"`
+}
+
+func (counterMigrationState) TableName() string { return "counter_migration_states" }
+
 // CheckReady 防止旧数据库未回填就启动新写路径。
 func (r *CounterRepository) CheckReady(ctx context.Context) error {
+	// A legacy outbox means counters may lag even if every projection row exists.
+	// Require an explicit offline rebuild before allowing the synchronous writer to start.
+	if r.db.Migrator().HasTable("notification_outbox") {
+		if !r.db.Migrator().HasTable(&counterMigrationState{}) {
+			return fmt.Errorf("检测到旧版 Outbox，停写并运行 go run ./cmd/migrate-counters -offline 后再启动")
+		}
+		var state counterMigrationState
+		if err := r.db.WithContext(ctx).First(&state, "name = ?", "direct-counter-v1").Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return fmt.Errorf("旧版计数尚未离线回填：停写后运行 go run ./cmd/migrate-counters -offline")
+			}
+			return err
+		}
+	}
 	var missing int64
 	if err := r.db.WithContext(ctx).Raw(`SELECT COUNT(*) FROM videos v
 		LEFT JOIN video_counters c ON c.video_id = v.id WHERE c.video_id IS NULL`).Scan(&missing).Error; err != nil {
@@ -161,23 +111,22 @@ func (r *CounterRepository) CheckReady(ctx context.Context) error {
 
 // BackfillOffline 只供明确停写后的迁移命令调用，不在启动或请求路径自动重算。
 func (r *CounterRepository) BackfillOffline(ctx context.Context) error {
-	var pending int64
-	if err := r.db.WithContext(ctx).Raw(`SELECT COUNT(*) FROM notification_outbox o
-		LEFT JOIN video_counter_consumptions c ON c.event_id = o.event_key
-		WHERE o.event_type = ? AND c.event_id IS NULL`, CounterEventType).Scan(&pending).Error; err != nil {
+	if err := r.db.WithContext(ctx).AutoMigrate(&counterMigrationState{}); err != nil {
 		return err
 	}
-	if pending > 0 {
-		return fmt.Errorf("仍有 %d 条未消费计数事件，请先恢复消费并排空后再回填", pending)
-	}
-	return r.db.WithContext(ctx).Exec(`INSERT INTO video_counters
+	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := tx.Exec(`INSERT INTO video_counters
 		(video_id, likes_count, favorites_count, comments_count, updated_at)
 		SELECT v.id, COALESCE(l.n, 0), COALESCE(f.n, 0), COALESCE(c.n, 0), UTC_TIMESTAMP(3)
 		FROM videos v
 		LEFT JOIN (SELECT video_id, COUNT(*) n FROM likes GROUP BY video_id) l ON l.video_id = v.id
 		LEFT JOIN (SELECT video_id, COUNT(*) n FROM favorites GROUP BY video_id) f ON f.video_id = v.id
-		LEFT JOIN (SELECT video_id, COUNT(*) n FROM comments GROUP BY video_id) c ON c.video_id = v.id
+		LEFT JOIN (SELECT video_id, COUNT(*) n FROM comments WHERE is_deleted = false GROUP BY video_id) c ON c.video_id = v.id
 		ON DUPLICATE KEY UPDATE likes_count = VALUES(likes_count),
 		favorites_count = VALUES(favorites_count), comments_count = VALUES(comments_count),
-		updated_at = VALUES(updated_at)`).Error
+		updated_at = VALUES(updated_at)`).Error; err != nil {
+			return err
+		}
+		return tx.Clauses(clause.OnConflict{UpdateAll: true}).Create(&counterMigrationState{Name: "direct-counter-v1", CompletedAt: time.Now().UTC()}).Error
+	})
 }

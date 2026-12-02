@@ -85,6 +85,7 @@ func (r *VideoRepository) GetByIDs(ctx context.Context, ids []uint) ([]Video, er
 	if len(ids) == 0 {
 		return videos, nil
 	}
+
 	keys := make([]string, len(ids))
 	for i, id := range ids {
 		keys[i] = cache.VideoKey(id)

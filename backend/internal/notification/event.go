@@ -12,7 +12,17 @@ type CommentCreatedEvent struct {
 	VideoID    uint `json:"video_id"`
 	ActorID    uint `json:"actor_id"`
 	ReceiverID uint `json:"receiver_id"`
+	ReplyToID  uint `json:"reply_to_id,omitempty"`
 }
+
+type CommentLikeCreatedEvent struct {
+	CommentLikeID uint `json:"comment_like_id"`
+	CommentID     uint `json:"comment_id"`
+	VideoID       uint `json:"video_id"`
+	ActorID       uint `json:"actor_id"`
+	ReceiverID    uint `json:"receiver_id"`
+}
+
 type FavoriteCreatedEvent struct {
 	FavoriteID uint `json:"favorite_id"`
 	VideoID    uint `json:"video_id"`

@@ -55,9 +55,6 @@ func newCRUDFixture(t *testing.T) *crudFixture {
 	}
 	t.Cleanup(func() {
 		ids := []uint{f.users[0].ID, f.users[1].ID}
-		if err := database.Where("JSON_EXTRACT(payload, '$.video_id') = ? OR JSON_EXTRACT(payload, '$.actor_id') IN ?", f.item.ID, ids).Delete(&notification.OutboxMessage{}).Error; err != nil {
-			t.Error(err)
-		}
 		for _, entity := range []any{&video.Like{}, &video.Favorite{}, &video.Comment{}} {
 			if err := database.Where("video_id = ?", f.item.ID).Delete(entity).Error; err != nil {
 				t.Error(err)
@@ -93,8 +90,8 @@ func (f *crudFixture) count(t *testing.T, entity any, where string, args ...any)
 
 func (f *crudFixture) assertVideoCounts(t *testing.T, comments, favorites, likes int64) {
 	t.Helper()
-	var current video.Video
-	if err := f.db.First(&current, f.item.ID).Error; err != nil {
+	var current video.VideoCounter
+	if err := f.db.Where("video_id = ?", f.item.ID).First(&current).Error; err != nil {
 		t.Fatal(err)
 	}
 	if current.CommentsCount != comments || current.FavoritesCount != favorites || current.LikesCount != likes {
@@ -102,14 +99,14 @@ func (f *crudFixture) assertVideoCounts(t *testing.T, comments, favorites, likes
 	}
 }
 
-func TestCRUDCommentAndFavoriteRollbackOnOutboxFailure(t *testing.T) {
+func TestCRUDCommentAndFavoriteRollbackOnNotificationFailure(t *testing.T) {
 	for _, kind := range []string{"comment", "favorite"} {
 		t.Run(kind, func(t *testing.T) {
 			f := newCRUDFixture(t)
-			errInjected := errors.New("injected video counter failure")
-			name := "crud:fail-counter"
+			errInjected := errors.New("injected notification failure")
+			name := "crud:fail-notification"
 			if err := f.db.Callback().Create().Before("gorm:create").Register(name, func(tx *gorm.DB) {
-				if tx.Statement.Table == "notification_outbox" {
+				if tx.Statement.Table == "notifications" {
 					tx.AddError(errInjected)
 				}
 			}); err != nil {
@@ -142,10 +139,10 @@ func TestCRUDNotificationWriteFailureRollsBackAllBusinessKinds(t *testing.T) {
 			f := newCRUDFixture(t)
 			errInjected := errors.New("injected notification failure")
 			name := "crud:fail-notification"
-			// 四类互动都在业务事务里写 notification_outbox，通知由 Consumer 异步落库；
-			// 所以 outbox 写入失败必须让业务一起回滚。
+			// 四类互动都在业务事务里直接写 notifications；
+			// 通知写入失败必须让业务一起回滚。
 			if err := f.db.Callback().Create().Before("gorm:create").Register(name, func(tx *gorm.DB) {
-				if tx.Statement.Table == "notification_outbox" {
+				if tx.Statement.Table == "notifications" {
 					tx.AddError(errInjected)
 				}
 			}); err != nil {
@@ -167,8 +164,8 @@ func TestCRUDNotificationWriteFailureRollsBackAllBusinessKinds(t *testing.T) {
 			if !errors.Is(err, errInjected) {
 				t.Fatalf("got %v, want injected failure", err)
 			}
-			if f.count(t, &notification.OutboxMessage{}, "JSON_EXTRACT(payload, '$.receiver_id') = ?", f.users[0].ID) != 0 {
-				t.Fatal("outbox event survived rollback")
+			if f.count(t, &notification.Notification{}, "receiver_id = ?", f.users[0].ID) != 0 {
+				t.Fatal("notification survived rollback")
 			}
 			for _, entity := range []any{&video.Like{}, &video.Favorite{}, &video.Comment{}} {
 				if f.count(t, entity, "video_id = ?", f.item.ID) != 0 {

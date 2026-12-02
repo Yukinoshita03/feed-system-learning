@@ -2,7 +2,6 @@ package social
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -34,7 +33,7 @@ func newFollowFixture(t *testing.T) (*gorm.DB, *Repository, account.Account, acc
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = sqlDB.Close() })
-	dbtest.Migrate(t, database, &account.Account{}, &Follow{}, &RelationStat{}, &notification.Notification{}, &notification.OutboxMessage{})
+	dbtest.Migrate(t, database, &account.Account{}, &Follow{}, &RelationStat{}, &notification.Notification{})
 
 	users := make([]account.Account, 0, 2)
 	for i := 0; i < 2; i++ {
@@ -57,10 +56,6 @@ func newFollowFixture(t *testing.T) (*gorm.DB, *Repository, account.Account, acc
 			if err := database.Where("receiver_id = ? OR actor_id = ?", user.ID, user.ID).Delete(&notification.Notification{}).Error; err != nil {
 				t.Error(err)
 			}
-			if err := database.Where("JSON_EXTRACT(payload, '$.receiver_id') = ? OR JSON_EXTRACT(payload, '$.actor_id') = ?", user.ID, user.ID).
-				Delete(&notification.OutboxMessage{}).Error; err != nil {
-				t.Error(err)
-			}
 			if err := database.Delete(&user).Error; err != nil {
 				t.Error(err)
 			}
@@ -69,8 +64,8 @@ func newFollowFixture(t *testing.T) (*gorm.DB, *Repository, account.Account, acc
 	return database, NewRepository(database), users[0], users[1]
 }
 
-// 关注只写 outbox，通知由 Consumer 异步落库；关注事件没有 video_id。
-func TestFollowPublishesOutboxEvent(t *testing.T) {
+// 关注事实和通知在同一事务中直接提交；关注事件没有 video_id。
+func TestFollowWritesNotificationImmediately(t *testing.T) {
 	db, repo, actor, target := newFollowFixture(t)
 	ctx := context.Background()
 
@@ -97,57 +92,39 @@ func TestFollowPublishesOutboxEvent(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	messages := make([]notification.OutboxMessage, 0, 1)
-	if err := db.Model(&notification.OutboxMessage{}).
-		Where("JSON_EXTRACT(payload, '$.receiver_id') = ?", target.ID).
-		Order("id ASC").Find(&messages).Error; err != nil {
+	var message notification.Notification
+	if err := db.Where("event_key = ?", fmt.Sprintf("follow:%d", saved.ID)).Take(&message).Error; err != nil {
 		t.Fatal(err)
 	}
-	if len(messages) != 1 {
-		t.Fatalf("outbox rows=%d, want=1", len(messages))
-	}
-	if messages[0].EventType != "follow.created" {
-		t.Fatalf("event_type=%q, want %q", messages[0].EventType, "follow.created")
-	}
-	if want := fmt.Sprintf("follow:%d", saved.ID); messages[0].EventKey != want {
-		t.Fatalf("event_key=%q, want %q", messages[0].EventKey, want)
+	if message.Kind != notification.Follow || message.ActorID != actor.ID || message.ReceiverID != target.ID || message.Content != "关注了你" {
+		t.Fatalf("notification=%+v", message)
 	}
 
-	var event notification.FollowCreatedEvent
-	if err := json.Unmarshal(messages[0].Payload, &event); err != nil {
-		t.Fatal(err)
-	}
-	want := notification.FollowCreatedEvent{FollowID: saved.ID, ActorID: actor.ID, ReceiverID: target.ID}
-	if event != want {
-		t.Fatalf("payload=%+v, want %+v", event, want)
-	}
-
-	// 通知必须由 Consumer 异步落库，关注事务里不能直接写 notifications。
 	var notifications int64
 	if err := db.Model(&notification.Notification{}).Where("receiver_id = ?", target.ID).
 		Count(&notifications).Error; err != nil {
 		t.Fatal(err)
 	}
-	if notifications != 0 {
-		t.Fatalf("notifications=%d, want=0（说明关注事务里还在同步写通知）", notifications)
+	if notifications != 1 {
+		t.Fatalf("notifications=%d, want=1", notifications)
 	}
 
 	// 重复关注不应该产生第二条事件。
 	if _, err := repo.SetFollowing(ctx, actor.ID, target.ID, true); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.Model(&notification.OutboxMessage{}).
-		Where("JSON_EXTRACT(payload, '$.receiver_id') = ?", target.ID).
+	if err := db.Model(&notification.Notification{}).
+		Where("receiver_id = ?", target.ID).
 		Count(&notifications).Error; err != nil {
 		t.Fatal(err)
 	}
 	if notifications != 1 {
-		t.Fatalf("outbox rows after duplicate follow=%d, want=1", notifications)
+		t.Fatalf("notifications after duplicate follow=%d, want=1", notifications)
 	}
 }
 
 // 关注自己不需要通知。
-func TestSelfFollowSkipsOutbox(t *testing.T) {
+func TestSelfFollowSkipsNotification(t *testing.T) {
 	db, repo, user, _ := newFollowFixture(t)
 	ctx := context.Background()
 
@@ -156,17 +133,17 @@ func TestSelfFollowSkipsOutbox(t *testing.T) {
 	}
 
 	var count int64
-	if err := db.Model(&notification.OutboxMessage{}).
-		Where("JSON_EXTRACT(payload, '$.receiver_id') = ?", user.ID).
+	if err := db.Model(&notification.Notification{}).
+		Where("receiver_id = ?", user.ID).
 		Count(&count).Error; err != nil {
 		t.Fatal(err)
 	}
 	if count != 0 {
-		t.Fatalf("outbox rows=%d, want=0（关注自己不该发通知）", count)
+		t.Fatalf("notifications=%d, want=0（关注自己不该发通知）", count)
 	}
 }
 
-func TestConcurrentDuplicateFollowCreatesOneRelationshipAndOutbox(t *testing.T) {
+func TestConcurrentDuplicateFollowCreatesOneRelationshipAndNotification(t *testing.T) {
 	db, repo, actor, target := newFollowFixture(t)
 	const workers = 32
 	start := make(chan struct{})
@@ -192,22 +169,22 @@ func TestConcurrentDuplicateFollowCreatesOneRelationshipAndOutbox(t *testing.T) 
 		Take(&follow).Error; err != nil {
 		t.Fatal(err)
 	}
-	var followCount, outboxCount int64
+	var followCount, notificationCount int64
 	if err := db.Model(&Follow{}).
 		Where("follower_id = ? AND vlogger_id = ?", actor.ID, target.ID).
 		Count(&followCount).Error; err != nil {
 		t.Fatal(err)
 	}
-	if err := db.Model(&notification.OutboxMessage{}).
+	if err := db.Model(&notification.Notification{}).
 		Where("event_key = ?", fmt.Sprintf("follow:%d", follow.ID)).
-		Count(&outboxCount).Error; err != nil {
+		Count(&notificationCount).Error; err != nil {
 		t.Fatal(err)
 	}
 	if followCount != 1 {
 		t.Fatalf("follow rows=%d, want=1", followCount)
 	}
-	if outboxCount != 1 {
-		t.Fatalf("outbox rows=%d, want=1", outboxCount)
+	if notificationCount != 1 {
+		t.Fatalf("notification rows=%d, want=1", notificationCount)
 	}
 	var stat RelationStat
 	if err := db.First(&stat, target.ID).Error; err != nil {
@@ -241,8 +218,8 @@ func TestConcurrentUniqueFollowsUpdateRelationStats(t *testing.T) {
 		if err := db.Where("user_id IN ?", statIDs).Delete(&RelationStat{}).Error; err != nil {
 			t.Error(err)
 		}
-		if err := db.Where("JSON_EXTRACT(payload, '$.actor_id') IN ? OR JSON_EXTRACT(payload, '$.receiver_id') = ?", actorIDs, target.ID).
-			Delete(&notification.OutboxMessage{}).Error; err != nil {
+		if err := db.Where("actor_id IN ? OR receiver_id = ?", actorIDs, target.ID).
+			Delete(&notification.Notification{}).Error; err != nil {
 			t.Error(err)
 		}
 		if err := db.Where("id IN ?", actorIDs).Delete(&account.Account{}).Error; err != nil {
@@ -266,16 +243,16 @@ func TestConcurrentUniqueFollowsUpdateRelationStats(t *testing.T) {
 		}
 	}
 
-	var followCount, outboxCount int64
+	var followCount, notificationCount int64
 	if err := db.Model(&Follow{}).Where("vlogger_id = ? AND follower_id IN ?", target.ID, actorIDs).Count(&followCount).Error; err != nil {
 		t.Fatal(err)
 	}
-	if err := db.Model(&notification.OutboxMessage{}).
-		Where("JSON_EXTRACT(payload, '$.receiver_id') = ?", target.ID).Count(&outboxCount).Error; err != nil {
+	if err := db.Model(&notification.Notification{}).
+		Where("receiver_id = ?", target.ID).Count(&notificationCount).Error; err != nil {
 		t.Fatal(err)
 	}
-	if followCount != workers || outboxCount != workers {
-		t.Fatalf("follow/outbox rows=%d/%d, want=%d/%d", followCount, outboxCount, workers, workers)
+	if followCount != workers || notificationCount != workers {
+		t.Fatalf("follow/notification rows=%d/%d, want=%d/%d", followCount, notificationCount, workers, workers)
 	}
 
 	var targetStat RelationStat
@@ -323,23 +300,23 @@ func TestRelationStatLazilyBackfillsExistingFollows(t *testing.T) {
 	if !stat.Initialized || stat.FollowerCount != 1 {
 		t.Fatalf("backfilled stat=%+v", stat)
 	}
-	var outboxCount int64
-	if err := db.Model(&notification.OutboxMessage{}).
-		Where("JSON_EXTRACT(payload, '$.actor_id') = ? AND JSON_EXTRACT(payload, '$.receiver_id') = ?", actor.ID, target.ID).
-		Count(&outboxCount).Error; err != nil {
+	var notificationCount int64
+	if err := db.Model(&notification.Notification{}).
+		Where("actor_id = ? AND receiver_id = ?", actor.ID, target.ID).
+		Count(&notificationCount).Error; err != nil {
 		t.Fatal(err)
 	}
-	if outboxCount != 0 {
-		t.Fatalf("duplicate follow emitted %d outbox rows, want=0", outboxCount)
+	if notificationCount != 0 {
+		t.Fatalf("duplicate follow emitted %d notifications, want=0", notificationCount)
 	}
 }
 
-func TestOutboxFailureRollsBackFollowAndRelationStats(t *testing.T) {
+func TestNotificationFailureRollsBackFollowAndRelationStats(t *testing.T) {
 	db, repo, actor, target := newFollowFixture(t)
-	injected := errors.New("injected outbox failure")
-	callbackName := fmt.Sprintf("social:fail-follow-outbox-%d", time.Now().UnixNano())
+	injected := errors.New("injected notification failure")
+	callbackName := fmt.Sprintf("social:fail-follow-notification-%d", time.Now().UnixNano())
 	if err := db.Callback().Create().Before("gorm:create").Register(callbackName, func(tx *gorm.DB) {
-		if tx.Statement.Table == "notification_outbox" {
+		if tx.Statement.Table == "notifications" {
 			tx.AddError(injected)
 		}
 	}); err != nil {
@@ -386,22 +363,22 @@ func TestConcurrentFollowAndUnfollowOnSamePair(t *testing.T) {
 			}
 		}
 
-		var followCount, outboxCount int64
+		var followCount, notificationCount int64
 		if err := db.Model(&Follow{}).
 			Where("follower_id = ? AND vlogger_id = ?", actor.ID, target.ID).
 			Count(&followCount).Error; err != nil {
 			t.Fatal(err)
 		}
-		if err := db.Model(&notification.OutboxMessage{}).
-			Where("JSON_EXTRACT(payload, '$.actor_id') = ? AND JSON_EXTRACT(payload, '$.receiver_id') = ?", actor.ID, target.ID).
-			Count(&outboxCount).Error; err != nil {
+		if err := db.Model(&notification.Notification{}).
+			Where("actor_id = ? AND receiver_id = ?", actor.ID, target.ID).
+			Count(&notificationCount).Error; err != nil {
 			t.Fatal(err)
 		}
 		if followCount > 1 {
 			t.Fatalf("round %d follow rows=%d, want at most 1", round, followCount)
 		}
-		if outboxCount != int64(round) {
-			t.Fatalf("round %d outbox rows=%d, want=%d", round, outboxCount, round)
+		if notificationCount != int64(round) {
+			t.Fatalf("round %d notification rows=%d, want=%d", round, notificationCount, round)
 		}
 	}
 }

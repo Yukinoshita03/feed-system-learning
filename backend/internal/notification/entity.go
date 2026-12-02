@@ -3,10 +3,11 @@ package notification
 import "time"
 
 const (
-	Like     = "like"
-	Comment  = "comment"
-	Favorite = "favorite"
-	Follow   = "follow"
+	Like        = "like"
+	Comment     = "comment"
+	CommentLike = "comment_like"
+	Favorite    = "favorite"
+	Follow      = "follow"
 )
 
 // Notification 保存互动通知；EventKey 来自业务记录，避免同一事件重复写入。
@@ -16,6 +17,7 @@ type Notification struct {
 	ActorID    uint       `gorm:"not null" json:"actor_id"`
 	Kind       string     `gorm:"size:16;not null" json:"kind"`
 	VideoID    uint       `gorm:"not null;default:0" json:"video_id"`
+	CommentID  *uint      `json:"comment_id,omitempty"`
 	Content    string     `gorm:"size:1000;not null" json:"content"`
 	EventKey   string     `gorm:"size:96;not null;uniqueIndex" json:"-"`
 	IsRead     bool       `gorm:"not null;default:false;index:idx_notification_receiver_read,priority:2" json:"is_read"`

@@ -4,7 +4,6 @@ import video "feed-system-learning/internal/video"
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -49,7 +48,7 @@ func newLikeFixture(t *testing.T) *likeFixture {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = sqlDB.Close() })
-	dbtest.Migrate(t, database, &account.Account{}, &video.Video{}, &video.VideoCounter{}, &video.VideoCounterConsumption{}, &video.Like{}, &video.Comment{}, &video.Favorite{}, &video.VideoView{}, &notification.Notification{}, &notification.OutboxMessage{})
+	dbtest.Migrate(t, database, &account.Account{}, &video.Video{}, &video.VideoCounter{}, &video.Like{}, &video.Comment{}, &video.Favorite{}, &video.VideoView{}, &notification.Notification{})
 	f := &likeFixture{db: database}
 	var dataCache *cache.Client
 	if addr, number := os.Getenv("FEED_TEST_REDIS_ADDR"), os.Getenv("FEED_TEST_REDIS_DB"); addr != "" && number != "" {
@@ -77,9 +76,6 @@ func newLikeFixture(t *testing.T) *likeFixture {
 	}
 	t.Cleanup(func() {
 		for _, item := range f.items {
-			if err := database.Where("JSON_EXTRACT(payload, '$.video_id') = ?", item.ID).Delete(&notification.OutboxMessage{}).Error; err != nil {
-				t.Error(err)
-			}
 			if err := database.Where("video_id = ?", item.ID).Delete(&video.Like{}).Error; err != nil {
 				t.Error(err)
 			}
@@ -120,7 +116,6 @@ func (f *likeFixture) publish(t *testing.T) video.Video {
 
 func (f *likeFixture) assertCount(t *testing.T, id uint, want int64) {
 	t.Helper()
-	f.applyCounters(t, id)
 	var item video.VideoCounter
 	var count int64
 	if err := f.db.Where("video_id = ?", id).First(&item).Error; err != nil {
@@ -168,16 +163,16 @@ func TestLikeConcurrentDuplicateRequests(t *testing.T) {
 		return err
 	})
 	f.assertCount(t, item.ID, 1)
-	if count := f.countOutbox(t, item.ID); count != 1 {
-		t.Fatalf("outbox events after duplicate likes=%d, want=1", count)
+	if count := f.countNotificationsFor(t, item.ID); count != 1 {
+		t.Fatalf("notifications after duplicate likes=%d, want=1", count)
 	}
 	if err := f.db.Create(&video.Like{VideoID: item.ID, AccountID: actor}).Error; err == nil {
 		t.Fatal("database accepted a duplicate like")
 	}
 	runLikeWorkers(t, 16, func(ctx context.Context, _ int) error { _, err := f.service.Unlike(ctx, item.ID, actor); return err })
 	f.assertCount(t, item.ID, 0)
-	if count := f.countOutbox(t, item.ID); count != 1 {
-		t.Fatalf("outbox events after unlike=%d, want=1", count)
+	if count := f.countNotificationsFor(t, item.ID); count != 1 {
+		t.Fatalf("notifications after unlike=%d, want=1", count)
 	}
 }
 
@@ -206,12 +201,12 @@ func TestLikeConcurrentAccountsAndMixedChanges(t *testing.T) {
 	f.assertCount(t, item.ID, 0)
 }
 
-func TestLikeOutboxFailureRollsBackRecord(t *testing.T) {
+func TestLikeNotificationFailureRollsBackRecord(t *testing.T) {
 	f := newLikeFixture(t)
 	item := f.publish(t)
-	injected := errors.New("injected counter failure")
-	if err := f.db.Callback().Create().Before("gorm:create").Register("like:counter_failure", func(db *gorm.DB) {
-		if db.Statement.Table == "notification_outbox" {
+	injected := errors.New("injected notification failure")
+	if err := f.db.Callback().Create().Before("gorm:create").Register("like:notification_failure", func(db *gorm.DB) {
+		if db.Statement.Table == "notifications" {
 			db.AddError(injected)
 		}
 	}); err != nil {
@@ -222,17 +217,16 @@ func TestLikeOutboxFailureRollsBackRecord(t *testing.T) {
 		t.Fatalf("error=%v, want counter failure", err)
 	}
 	f.assertCount(t, item.ID, 0)
-	if count := f.countOutbox(t, item.ID); count != 0 {
-		t.Fatalf("outbox events after transaction rollback=%d, want=0", count)
+	if count := f.countNotificationsFor(t, item.ID); count != 0 {
+		t.Fatalf("notifications after transaction rollback=%d, want=0", count)
 	}
 }
 
-func (f *likeFixture) countOutbox(t *testing.T, videoID uint) int64 {
+func (f *likeFixture) countNotificationsFor(t *testing.T, videoID uint) int64 {
 	t.Helper()
 	var count int64
-	if err := f.db.Model(&notification.OutboxMessage{}).
-		Where("JSON_EXTRACT(payload, '$.video_id') = ?", videoID).
-		Where("event_type <> ?", video.CounterEventType).
+	if err := f.db.Model(&notification.Notification{}).
+		Where("video_id = ?", videoID).
 		Count(&count).Error; err != nil {
 		t.Fatal(err)
 	}
@@ -324,7 +318,6 @@ func TestLikeProjectionOverridesConcurrentOldMetadataFill(t *testing.T) {
 	if _, err := f.service.Like(context.Background(), item.ID, f.accounts[1].ID); err != nil {
 		t.Fatal(err)
 	}
-	f.applyCounters(t, item.ID)
 	unblock()
 	select {
 	case err := <-done:
@@ -340,30 +333,5 @@ func TestLikeProjectionOverridesConcurrentOldMetadataFill(t *testing.T) {
 	got, err := f.videos.GetByID(context.Background(), item.ID)
 	if err != nil || got.LikesCount != 1 {
 		t.Fatalf("new count=%+v, error=%v", got, err)
-	}
-}
-
-// applyCounters 只在需要验证最终收敛的断言前驱动消费；生产接口本身不会调用。
-func (f *likeFixture) counterEvents(t *testing.T, id uint) []video.CounterEvent {
-	t.Helper()
-	var messages []notification.OutboxMessage
-	if err := f.db.Where("event_type = ? AND JSON_EXTRACT(payload, '$.video_id') = ?", video.CounterEventType, id).Order("id ASC").Find(&messages).Error; err != nil {
-		t.Fatal(err)
-	}
-	events := make([]video.CounterEvent, 0, len(messages))
-	for _, message := range messages {
-		var event video.CounterEvent
-		if err := json.Unmarshal(message.Payload, &event); err != nil {
-			t.Fatal(err)
-		}
-		events = append(events, event)
-	}
-	return events
-}
-
-func (f *likeFixture) applyCounters(t *testing.T, id uint) {
-	t.Helper()
-	if err := video.NewCounterRepository(f.db).ApplyBatch(context.Background(), f.counterEvents(t, id)); err != nil {
-		t.Fatal(err)
 	}
 }

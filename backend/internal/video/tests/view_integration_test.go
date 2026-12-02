@@ -46,7 +46,7 @@ func newViewFixture(t *testing.T) *viewFixture {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = sqlDB.Close() })
-	dbtest.Migrate(t, database, &account.Account{}, &video.Video{}, &video.VideoCounter{}, &video.VideoCounterConsumption{}, &video.Like{}, &video.Comment{}, &video.Favorite{}, &video.VideoView{})
+	dbtest.Migrate(t, database, &account.Account{}, &video.Video{}, &video.VideoCounter{}, &video.Like{}, &video.Comment{}, &video.Favorite{}, &video.VideoView{})
 
 	f := &viewFixture{db: database}
 	var dataCache *cache.Client

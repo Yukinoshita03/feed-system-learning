@@ -6,7 +6,6 @@ import (
 	"feed-system-learning/internal/cache"
 	"feed-system-learning/internal/feed"
 	"feed-system-learning/internal/middleware"
-	"feed-system-learning/internal/mq"
 	"feed-system-learning/internal/notification"
 	"feed-system-learning/internal/social"
 	"feed-system-learning/internal/video"
@@ -17,7 +16,7 @@ import (
 	"gorm.io/gorm"
 )
 
-func SetRouter(db *gorm.DB, tokens *auth.TokenManager, redisClient *redis.Client, accessTokenTTL time.Duration, dataCache *cache.Client, mqClient *mq.Client) *gin.Engine {
+func SetRouter(db *gorm.DB, tokens *auth.TokenManager, redisClient *redis.Client, accessTokenTTL time.Duration, dataCache *cache.Client) *gin.Engine {
 	r := gin.Default()
 
 	r.GET("/healthz", func(c *gin.Context) {
@@ -66,12 +65,18 @@ func SetRouter(db *gorm.DB, tokens *auth.TokenManager, redisClient *redis.Client
 	protectedVideoRoutes.POST("/recordView", viewhandler.Record)
 
 	commentrepo := video.NewCommentRepository(db, videorepo)
-	commenthandler := video.NewCommentHandler(video.NewCommentService(commentrepo))
+	commentlikerepo := video.NewCommentLikeRepository(db)
+	commenthandler := video.NewCommentHandler(video.NewCommentService(commentrepo, commentlikerepo))
+	commentlikehandler := video.NewCommentLikeHandler(video.NewCommentLikeService(commentlikerepo))
 	comments := r.Group("/comment")
 	comments.POST("/list", commenthandler.List)
 	comments.POST("/listAll", commenthandler.ListAll)
+	comments.POST("/listThreads", middleware.OptionalJWT(tokens, accountrepo), commenthandler.ListThreads)
+	comments.POST("/listReplies", middleware.OptionalJWT(tokens, accountrepo), commenthandler.ListReplies)
 	comments.POST("/publish", middleware.RequireJWT(tokens, accountrepo), commenthandler.Publish)
 	comments.POST("/delete", middleware.RequireJWT(tokens, accountrepo), commenthandler.Delete)
+	comments.POST("/like", middleware.RequireJWT(tokens, accountrepo), commentlikehandler.Like)
+	comments.POST("/unlike", middleware.RequireJWT(tokens, accountrepo), commentlikehandler.Unlike)
 
 	favoriterepo := video.NewFavoriteRepository(db, videorepo)
 	favoritehandler := video.NewFavoriteHandler(video.NewFavoriteService(favoriterepo))
@@ -98,7 +103,7 @@ func SetRouter(db *gorm.DB, tokens *auth.TokenManager, redisClient *redis.Client
 	socialRoutes.POST("/getAllFollowers", socialhandler.Followers)
 	socialRoutes.POST("/getAllVloggers", socialhandler.Following)
 
-	notificationhandler := notification.NewHandler(notification.NewService(notification.NewRepository(db), mqClient))
+	notificationhandler := notification.NewHandler(notification.NewService(notification.NewRepository(db)))
 	notificationRoutes := r.Group("/notification", middleware.RequireJWT(tokens, accountrepo))
 	notificationRoutes.POST("/list", notificationhandler.List)
 	notificationRoutes.POST("/unreadCount", notificationhandler.UnreadCount)

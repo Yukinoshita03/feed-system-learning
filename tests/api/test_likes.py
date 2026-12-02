@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
 import json
 
 import allure
@@ -148,6 +149,35 @@ def test_concurrent_http_like_requests_are_idempotent(api_base_url, http, like_v
         await_video_counts(item["id"], likes_count=count)
         assert post(http, api_base_url, "/video/getDetail", {"id": item["id"]})["likes_count"] == count
         assert post(http, api_base_url, "/like/isLiked", {"video_id": item["id"]}, headers)["is_liked"] is bool(count)
+
+
+def test_multiple_accounts_toggle_likes_concurrently(api_base_url, http, like_video, create_account, login_account, await_video_counts):
+    item, _ = like_video
+    users = [login_account(create_account()) for _ in range(12)]
+    headers = [{"Authorization": "Bearer " + user["token"]} for user in users]
+    body = {"video_id": item["id"]}
+
+    with ThreadPoolExecutor(max_workers=12) as workers:
+        initial = list(workers.map(lambda auth: post(requests, api_base_url, "/like/like", body, auth), headers))
+    assert all(result["is_liked"] and result["changed"] for result in initial)
+    await_video_counts(item["id"], likes_count=12)
+
+    start = Barrier(len(headers))
+
+    def toggle(auth):
+        start.wait(timeout=10)
+        for round_number in range(8):
+            liked = round_number % 2 == 0
+            endpoint = "/like/like" if liked else "/like/unlike"
+            result = post(requests, api_base_url, endpoint, body, auth)
+            assert result["is_liked"] is liked
+            assert result["changed"] is (round_number > 0)
+
+    with ThreadPoolExecutor(max_workers=12) as workers:
+        list(workers.map(toggle, headers))
+    for auth in headers:
+        assert post(http, api_base_url, "/like/isLiked", body, auth)["is_liked"] is False
+    await_video_counts(item["id"], likes_count=0)
 
 
 def test_revoked_token_is_not_used_as_feed_identity(api_base_url, http, like_video, create_account, login_account):

@@ -44,7 +44,7 @@ func newRankingFixture(t *testing.T) *rankingFixture {
 	}
 	t.Cleanup(func() { _ = sqlDB.Close() })
 	dbtest.Migrate(t, database,
-		&account.Account{}, &video.Video{}, &video.VideoCounter{}, &video.VideoCounterConsumption{}, &video.Like{}, &video.Favorite{}, &video.Comment{},
+		&account.Account{}, &video.Video{}, &video.VideoCounter{}, &video.Like{}, &video.Favorite{}, &video.Comment{},
 		&video.VideoView{}, &video.InteractionHourly{})
 
 	tx := database.Begin()

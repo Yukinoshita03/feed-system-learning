@@ -106,12 +106,12 @@ FEED_TEST_MYSQL_DSN='root@tcp(127.0.0.1:3306)/feed_service_pytest?charset=utf8mb
 FEED_TEST_REDIS_ADDR='127.0.0.1:6380' \
 FEED_TEST_REDIS_PASSWORD='' \
 FEED_TEST_REDIS_DB='1' \
-  go test -race -p 1 ./internal/cache ./internal/feed ./internal/video ./internal/middleware -count=1 -v
+  go test -race -p 1 ./internal/cache ./internal/feed ./internal/video/... ./internal/middleware -count=1 -v
 ```
 
 缓存测试使用已提交的测试记录验证跨请求效果，结束时删除自己创建的账号、视频及缓存 key；不清空整个 Redis。没有显式配置专用 MySQL、Redis 地址和 DB 时会跳过这些集成用例。缓存失效失败时数据库写入仍成功，最终依靠 TTL 收敛；测试不把它当作跨系统强一致性。
 
-同一命令也会执行 `backend/internal/video/like_integration_test.go`：验证同一账号并发重复点赞/取消、多账号并发计数、计数更新失败的事务回滚、点赞列表排序、视频删除竞态和旧计数回填保护。测试通过独立 SQL 计数对比 `likes` 记录数和 `videos.likes_count`。由于这些包共用测试数据库，使用 `-p 1` 串行执行包；各测试内部仍会发起并发请求。点赞 SQL 测试需要显式 MySQL 连接，缓存相关检查还需要 Redis。
+同一命令也会执行 `backend/internal/video/tests/like_integration_test.go` 和 `like_deadlock_integration_test.go`：验证并发点赞/取消、计数、事务回滚，以及死锁重试、重试上限和取消请求。测试通过独立 SQL 计数对比 `likes` 记录数和 `video_counters.likes_count`。由于这些包共用测试数据库，使用 `-p 1` 串行执行包；各测试内部仍会发起并发请求。点赞 SQL 测试需要显式 MySQL 连接，缓存相关检查还需要 Redis。
 
 ## Selenium 页面测试
 
@@ -142,6 +142,10 @@ FEED_WEB_BASE_URL='http://127.0.0.1:5174' \
 
 `test_comments.py` 验证评论发布、分页插入稳定性、计数和缓存失效、作者权限、非法正文、登录要求、并发发布和视频删除清理。
 
+`test_comment_replies.py` 验证一级评论和回复的归属、分页、回复通知、删除占位、跨视频拒绝以及回复与删除并发时的计数。
+
+`test_comment_likes.py` 验证一级评论和回复的点赞、取消、分页与个人状态、通知去重、删除占位以及多人并发操作。
+
 `test_favorites.py` 检查收藏的重复操作、账号隔离、分页顺序、并发计数、视频删除清理、缓存失效、登录要求和非法参数。
 
 `test_social.py` 验证关注身份、双方列表与计数、分页、重复操作、自关注拒绝、非法账号、相互并发关注和公开资料字段。
@@ -152,7 +156,7 @@ FEED_WEB_BASE_URL='http://127.0.0.1:5174' \
 新增 `test_comments.py`、`test_favorites.py`、`test_social.py`、`test_notifications.py`。在前文隔离环境中运行：
 
 ```bash
-python -m pytest tests/api/test_comments.py tests/api/test_favorites.py tests/api/test_social.py tests/api/test_notifications.py -q --alluredir=reports/allure-results
+python -m pytest tests/api/test_comments.py tests/api/test_comment_replies.py tests/api/test_comment_likes.py tests/api/test_favorites.py tests/api/test_social.py tests/api/test_notifications.py -q --alluredir=reports/allure-results
 ```
 
 `test_notifications.py` 验证四种业务通知、重复请求去重、自操作排除、按接收人隔离、单条/批量/全量已读、删除、未读筛选、分页和非法参数。
@@ -172,16 +176,6 @@ python -m pytest tests/ui/test_crud_pages.py -q --alluredir=reports/allure-resul
 ```
 
 
-## 异步互动计数回归
+## 互动计数回归
 
-三类互动写接口确认状态及 `changed`，不再返回同步总计数。`await_video_counts` 在有界时间内轮询详情，验证后台投影收敛；通知用例也等待异步投递。元数据缓存继续复用，计数从 `video_counters` 补齐。新增 `counter*_integration_test.go` 覆盖批量、乱序、重复、ACK 失败、外键、删除及离线迁移。
-
-已有测试库升级前也应先停写并执行 `go run ./cmd/migrate-counters -offline`；测试后端启动需要 RabbitMQ，且同时声明通知队列和计数队列。测试专用配置还包括 `RABBITMQ_COUNTER_QUEUE`、`RABBITMQ_COUNTER_DLQ`；隔离 Exchange、DLX、队列名称，避免误消费开发消息。
-
-Go 集成及 RabbitMQ 端到端回归可设置前文专用 MySQL/Redis 配置后执行：
-
-```bash
-RABBITMQ_SMOKE=1 go test -race -p 1 ./... -count=1 -timeout=120s
-```
-
-如果本机默认 Go 安装损坏，可为本次命令使用 `GOTOOLCHAIN=go1.24.5 GOSUMDB=sum.golang.org`，不需要改系统 Go 源码。页面刷新计数的测试先确认后台已追上，再验证刷新展示；点击时的红心和本地加减无需等待消费者。
+点赞、收藏和评论的事实与计数在一个 MySQL 事务中提交，通知也在事务中写入。旧版测试库需先停写并按 [迁移说明](../docs/异步互动计数设计.md) 回填。设置前文专用 MySQL/Redis 配置后可执行 `go test -race -p 1 ./... -count=1`。

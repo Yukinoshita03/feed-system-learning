@@ -2,10 +2,13 @@ package video
 
 import (
 	"errors"
+	"net/http"
+
+	"feed-system-learning/internal/middleware"
 	"feed-system-learning/internal/pagination"
+
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
-	"net/http"
 )
 
 type CommentHandler struct{ service *CommentService }
@@ -38,6 +41,35 @@ func (h *CommentHandler) List(c *gin.Context) { h.list(c, false) }
 
 // POST /comment/listAll：兼容原前端，返回单页数组；分页调用使用 /comment/list。
 func (h *CommentHandler) ListAll(c *gin.Context) { h.list(c, true) }
+
+// ListThreads 和 ListReplies 供分层评论页面分别加载一级评论与回复。
+func (h *CommentHandler) ListThreads(c *gin.Context) {
+	var req ListCommentsRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "评论查询参数不正确"})
+		return
+	}
+	page, err := h.service.ListThreads(c.Request.Context(), req, c.GetUint(middleware.AccountIDKey))
+	if err != nil {
+		writeCommentError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, page)
+}
+
+func (h *CommentHandler) ListReplies(c *gin.Context) {
+	var req ListRepliesRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "回复查询参数不正确"})
+		return
+	}
+	page, err := h.service.ListReplies(c.Request.Context(), req, c.GetUint(middleware.AccountIDKey))
+	if err != nil {
+		writeCommentError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, page)
+}
 
 func (h *CommentHandler) list(c *gin.Context, arrayOnly bool) {
 	var req ListCommentsRequest
@@ -80,7 +112,7 @@ func (h *CommentHandler) Delete(c *gin.Context) {
 
 func writeCommentError(c *gin.Context, err error) {
 	switch {
-	case errors.Is(err, ErrInvalidComment), errors.Is(err, pagination.ErrInvalidPage):
+	case errors.Is(err, ErrInvalidComment), errors.Is(err, ErrInvalidCommentLike), errors.Is(err, pagination.ErrInvalidPage):
 		c.JSON(400, gin.H{"error": err.Error()})
 	case errors.Is(err, ErrCommentForbidden):
 		c.JSON(403, gin.H{"error": err.Error()})
